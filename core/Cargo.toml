@@ -11,7 +11,7 @@ crate-type = ["cdylib", "rlib"]
 adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 argon2 = "0.5"
 chacha20poly1305 = "0.10"
-getrandom = "0.2"
+getrandom = "0.4"
 librqbit = { version = "9.1", default-features = false, features = ["default-tls"] }
 native-tls = "0.2"
 serde = { version = "1.0.230", features = ["derive"] }
