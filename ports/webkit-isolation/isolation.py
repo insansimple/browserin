@@ -98,6 +98,16 @@ def verify(phase):
         assert actual_popup == (role, f"isolation={role}"), f"popup lost {role} storage"
 
 
+def run_phase(exe, origin, phase, data, stores):
+    if sys.platform == "darwin":
+        for role in sorted(ROLES):
+            subprocess.run(
+                [exe, origin, phase, data, *stores, role], check=True, timeout=50
+            )
+    else:
+        subprocess.run([exe, origin, phase, data, *stores], check=True, timeout=50)
+
+
 def main():
     exe = sys.argv[1]
     with (
@@ -109,7 +119,7 @@ def main():
         stores = [str(uuid.uuid4()), str(uuid.uuid4())]
         try:
             for phase in ("seed", "reopen"):
-                subprocess.run([exe, origin, phase, data, *stores], check=True, timeout=50)
+                run_phase(exe, origin, phase, data, stores)
                 verify(phase)
         except (subprocess.SubprocessError, AssertionError):
             print(f"Observed WebKit reports: {REPORTS!r}", file=sys.stderr)

@@ -9,6 +9,7 @@ use tao::{
 use wry::{NewWindowResponse, WebViewBuilder};
 
 fn main() -> Result<(), Box<dyn Error>> {
+    const ROLES: [&str; 4] = ["regular-a", "regular-b", "temporary-a", "temporary-b"];
     let mut args = std::env::args().skip(1);
     let origin = args.next().ok_or("missing loopback origin")?;
     let port = origin
@@ -25,6 +26,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         args.next().ok_or("missing store ID")?,
         args.next().ok_or("missing store ID")?,
     ];
+    let roles = match args.next() {
+        Some(role) if ROLES.contains(&role.as_str()) => vec![role],
+        Some(_) => return Err("invalid role".into()),
+        None => ROLES.iter().map(|role| role.to_string()).collect(),
+    };
 
     if phase == "cleanup" {
         #[cfg(target_os = "macos")]
@@ -39,9 +45,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut views = Vec::new();
     #[cfg(target_os = "linux")]
     let mut contexts = Vec::new();
-    let roles = ["regular-a", "regular-b", "temporary-a", "temporary-b"];
     for (index, role) in roles.into_iter().enumerate() {
-        let temporary = index >= 2;
+        let temporary = role.starts_with("temporary-");
         let window = WindowBuilder::new()
             .with_title(format!("Browserin isolation fixture – {role}"))
             .with_inner_size(LogicalSize::new(480, 280))
@@ -58,8 +63,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             if temporary {
                 builder
             } else {
+                let store_index = if role == "regular-b" { 1 } else { 0 };
                 builder.with_data_store_identifier(
-                    *uuid::Uuid::parse_str(&store_ids[index])?.as_bytes(),
+                    *uuid::Uuid::parse_str(&store_ids[store_index])?.as_bytes(),
                 )
             }
         };
@@ -116,7 +122,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         #[cfg(target_os = "linux")]
         contexts.push(context);
     }
-    let mut complete = [false; 4];
+    let mut complete = vec![false; views.len()];
     event_loop.run(move |event, _, flow| {
         let _keep_alive = &views;
         #[cfg(target_os = "linux")]
@@ -124,7 +130,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         *flow = ControlFlow::Wait;
         if let Event::UserEvent(index) = event {
             complete[index] = true;
-            if complete.into_iter().all(|done| done) {
+            if complete.iter().all(|done| *done) {
                 *flow = ControlFlow::Exit;
             }
         }
