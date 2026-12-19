@@ -14,8 +14,10 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::Shell::{SHChangeNotify, ShellExecuteW, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
+use crate::APP_NAME;
+
 const PROG_ID: &str = "BrowserinHTML";
-const APP_NAME: &str = "Browserin";
+const APP_KEY: &str = "Browserin";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DefaultBrowserStatus {
@@ -51,8 +53,8 @@ impl RegistryLayout {
     fn production() -> Self {
         Self {
             registered_apps: r"Software\RegisteredApplications".to_string(),
-            app_root: r"Software\Browserin".to_string(),
-            capabilities: r"Software\Browserin\Capabilities".to_string(),
+            app_root: format!(r"Software\{APP_KEY}"),
+            capabilities: format!(r"Software\{APP_KEY}\Capabilities"),
             prog_id_class: format!(r"Software\Classes\{PROG_ID}"),
             url_user_choice_http:
                 r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoice"

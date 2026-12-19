@@ -679,24 +679,7 @@ impl DownloadManager {
     }
 
     fn persist_entries(&self) {
-        let list: Vec<DownloadEntry> = {
-            let guard = self.entries.lock().unwrap();
-            guard
-                .iter()
-                .filter(|d| !d.is_ephemeral)
-                .take(200)
-                .cloned()
-                .collect()
-        };
-        if let Some(parent) = self.store_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let tmp = self.store_path.with_extension("json.tmp");
-        if let Ok(json) = serde_json::to_string_pretty(&list) {
-            if fs::write(&tmp, json).is_ok() {
-                let _ = fs::rename(&tmp, &self.store_path);
-            }
-        }
+        Self::persist_snapshot(&self.store_path, &self.entries.lock().unwrap());
     }
 
     pub fn list(&self) -> Vec<DownloadEntry> {
@@ -768,8 +751,8 @@ impl DownloadManager {
                     item.finished_at = Some(unix_now_secs());
                 }
             }
+            Self::persist_snapshot(&self.store_path, &guard);
         }
-        self.persist_entries();
     }
 
     /// Writes already-fetched bytes directly to `target_dir` and records a completed download entry.
@@ -942,8 +925,8 @@ impl DownloadManager {
                         item.speed_bps = 0;
                         item.active_threads = 0;
                     }
+                    Self::persist_snapshot(&store_path, &guard);
                 }
-                Self::persist_snapshot(&store_path, &entries);
                 on_update();
                 return;
             }
@@ -994,7 +977,7 @@ impl DownloadManager {
                         .to_string();
                 }
             }
-            Self::persist_snapshot(&store_path, &entries);
+            Self::persist_snapshot(&store_path, &entries.lock().unwrap());
             on_update();
 
             run_segmented_workers(
@@ -1114,7 +1097,7 @@ impl DownloadManager {
                         item.segments = seg_cnt;
                     }
                 }
-                Self::persist_snapshot(&store_path, &entries);
+                Self::persist_snapshot(&store_path, &entries.lock().unwrap());
                 on_update();
                 (info.final_url, info.total_bytes, info.supports_range, segs)
             };
@@ -1225,18 +1208,12 @@ impl DownloadManager {
         self.persist_entries();
     }
 
-    fn persist_snapshot(store_path: &Path, entries: &Arc<Mutex<Vec<DownloadEntry>>>) {
-        let list: Vec<DownloadEntry> = {
-            let guard = entries.lock().unwrap();
-            guard.iter().filter(|d| !d.is_ephemeral).take(200).cloned().collect()
-        };
-        if let Some(parent) = store_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let tmp = store_path.with_extension("json.tmp");
-        if let Ok(json) = serde_json::to_string_pretty(&list) {
-            if fs::write(&tmp, json).is_ok() {
-                let _ = fs::rename(&tmp, store_path);
+    // The caller holds the entries lock until the snapshot has been published.
+    fn persist_snapshot(store_path: &Path, entries: &[DownloadEntry]) {
+        let list: Vec<_> = entries.iter().filter(|item| !item.is_ephemeral).take(200).collect();
+        if let Ok(json) = serde_json::to_vec_pretty(&list) {
+            if let Err(error) = crate::storage::write_atomic(store_path, &json) {
+                eprintln!("Browserin download history: {error}");
             }
         }
     }
@@ -1265,8 +1242,8 @@ impl DownloadManager {
                     .to_string();
                 item.finished_at = Some(unix_now_secs());
             }
+            Self::persist_snapshot(store_path, &guard);
         }
-        Self::persist_snapshot(store_path, entries);
     }
 
     fn finish_entry_cancelled(
@@ -1283,8 +1260,8 @@ impl DownloadManager {
                 item.error = None;
                 item.finished_at = Some(unix_now_secs());
             }
+            Self::persist_snapshot(store_path, &guard);
         }
-        Self::persist_snapshot(store_path, entries);
     }
 
     fn finish_entry_error(
@@ -1302,8 +1279,8 @@ impl DownloadManager {
                 item.error = Some(err);
                 item.finished_at = Some(unix_now_secs());
             }
+            Self::persist_snapshot(store_path, &guard);
         }
-        Self::persist_snapshot(store_path, entries);
     }
 }
 
@@ -1668,8 +1645,8 @@ fn run_segmented_workers(
                 item.speed_bps = 0;
                 item.active_threads = 0;
             }
+            DownloadManager::persist_snapshot(&store_path, &guard);
         }
-        DownloadManager::persist_snapshot(&store_path, &entries);
         on_update();
         return;
     }
@@ -1858,16 +1835,21 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let stop_srv = Arc::new(AtomicBool::new(false));
         let srv_payload = Arc::new(payload.clone());
+        let first_range = Arc::new((Mutex::new((false, false)), Condvar::new()));
 
         let stop_c = stop_srv.clone();
         let data_c = srv_payload.clone();
+        let range_c = first_range.clone();
         let srv_thread = std::thread::spawn(move || {
             let _ = listener.set_nonblocking(true);
             while !stop_c.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let d = data_c.clone();
+                        let range = range_c.clone();
                         std::thread::spawn(move || {
+                            // Accepted sockets can inherit a nonblocking listener on macOS.
+                            stream.set_nonblocking(false).unwrap();
                             let mut reader = BufReader::new(stream.try_clone().unwrap());
                             let mut req_line = String::new();
                             if reader.read_line(&mut req_line).is_err() {
@@ -1889,9 +1871,9 @@ mod tests {
 
                             if is_head {
                                 let hdr = if is_fallback {
-                                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", d.len())
+                                    format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", d.len())
                                 } else {
-                                    format!("HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"bundle.bin\"\r\n\r\n", d.len())
+                                    format!("HTTP/1.1 200 OK\r\nConnection: close\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"bundle.bin\"\r\n\r\n", d.len())
                                 };
                                 let _ = stream.write_all(hdr.as_bytes());
                                 return;
@@ -1904,23 +1886,30 @@ mod tests {
                                     let en = parts.next().and_then(|x| x.parse::<usize>().ok()).unwrap_or(d.len() - 1).min(d.len() - 1);
                                     let slice = &d[st..=en];
                                     let hdr = format!(
-                                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {st}-{en}/{}\r\nContent-Length: {}\r\n\r\n",
+                                        "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {st}-{en}/{}\r\nContent-Length: {}\r\n\r\n",
                                         d.len(),
                                         slice.len()
                                     );
                                     let _ = stream.write_all(hdr.as_bytes());
-                                    // Stream with tiny delay on large chunks so pause test can catch it mid-flight
-                                    for chunk in slice.chunks(64 * 1024) {
+                                    for (index, chunk) in slice.chunks(64 * 1024).enumerate() {
                                         if stream.write_all(chunk).is_err() {
                                             return;
                                         }
-                                        std::thread::sleep(Duration::from_millis(8));
+                                        if index == 0 {
+                                            let (state, ready) = &*range;
+                                            let mut phase = state.lock().unwrap();
+                                            phase.0 = true;
+                                            ready.notify_all();
+                                            let _ = ready
+                                                .wait_timeout_while(phase, Duration::from_secs(10), |phase| !phase.1)
+                                                .unwrap();
+                                        }
                                     }
                                     return;
                                 }
                             }
 
-                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", d.len());
+                            let hdr = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", d.len());
                             let _ = stream.write_all(hdr.as_bytes());
                             let _ = stream.write_all(&d);
                         });
@@ -1936,13 +1925,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("browserin_seg_{}", Uuid::new_v4().simple()));
         let store_path = root.join("downloads.json");
         let mgr = DownloadManager::new(store_path.clone());
-        let sig = Arc::new((Mutex::new(0_usize), Condvar::new()));
-        let sig_c = sig.clone();
-        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            let (m, cv) = &*sig_c;
-            *m.lock().unwrap() += 1;
-            cv.notify_all();
-        });
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
 
         // A. Multi-thread download with pause + resume
         let dl_id = mgr.start_segmented_download(
@@ -1967,25 +1950,39 @@ mod tests {
             notify.clone(),
         );
 
-        std::thread::sleep(Duration::from_millis(70));
+        let (range_state, range_ready) = &*first_range;
+        let (mut phase, _) = range_ready
+            .wait_timeout_while(range_state.lock().unwrap(), Duration::from_secs(5), |phase| !phase.0)
+            .unwrap();
+        let streaming = phase.0;
         let paused = mgr.pause_segmented(&dl_id);
-        assert!(paused || mgr.list()[0].status == DownloadStatus::Completed);
+        phase.1 = true;
+        range_ready.notify_all();
+        drop(phase);
+        let snapshot = mgr.list();
+        assert!(
+            streaming && paused,
+            "{:?}: {:?}",
+            snapshot[0].status,
+            snapshot[0].error
+        );
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while mgr.list()[0].status == DownloadStatus::InProgress && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(25));
         }
 
-        if mgr.list()[0].status == DownloadStatus::Paused {
-            mgr.resume_segmented(&dl_id, 4, None, None, None, notify.clone()).unwrap();
-        }
+        let paused_entry = mgr.list().remove(0);
+        assert_eq!(paused_entry.status, DownloadStatus::Paused, "{:?}", paused_entry.error);
+        assert!(paused_entry.received_bytes < payload_len as u64);
+        mgr.resume_segmented(&dl_id, 4, None, None, None, notify.clone()).unwrap();
         let deadline2 = Instant::now() + Duration::from_secs(8);
         while mgr.list()[0].status == DownloadStatus::InProgress && Instant::now() < deadline2 {
             std::thread::sleep(Duration::from_millis(25));
         }
 
         let entries = mgr.list();
-        assert_eq!(entries[0].status, DownloadStatus::Completed);
+        assert_eq!(entries[0].status, DownloadStatus::Completed, "{:?}", entries[0].error);
         assert_eq!(entries[0].file_name, "bundle.bin");
         assert_eq!(entries[0].received_bytes, payload_len as u64);
         assert_eq!(fs::read(&entries[0].path).unwrap(), payload);
@@ -1993,7 +1990,9 @@ mod tests {
         // Persisted to downloads.json
         let reloaded = DownloadManager::new(store_path.clone());
         assert_eq!(reloaded.list().len(), 1);
-        assert_eq!(reloaded.list()[0].status, DownloadStatus::Completed);
+        let persisted = reloaded.list().remove(0);
+        assert_eq!(persisted.status, DownloadStatus::Completed, "{:?}", persisted.error);
+        assert_eq!(persisted.received_bytes, payload_len as u64);
 
         // B. Single-stream fallback + Ephemeral isolation (not persisted)
         let _dl_eph = mgr.start_segmented_download(
@@ -2023,7 +2022,7 @@ mod tests {
         }
         let list2 = mgr.list();
         assert_eq!(list2.len(), 2);
-        assert_eq!(list2[0].status, DownloadStatus::Completed);
+        assert_eq!(list2[0].status, DownloadStatus::Completed, "{:?}", list2[0].error);
         assert_eq!(fs::read(&list2[0].path).unwrap(), payload);
 
         // Ephemeral item MUST NOT appear in reloaded downloads.json

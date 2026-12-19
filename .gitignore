@@ -14,3 +14,9 @@ dist/
 .DS_Store
 Thumbs.db
 desktop.ini
+/graphify-out/
+/packaging/unix/__pycache__/
+**/__pycache__/
+*.pyc
+ports/desktop-cef/dist/
+ports/desktop-cef/dist-packages/
