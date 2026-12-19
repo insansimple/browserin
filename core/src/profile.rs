@@ -353,11 +353,8 @@ pub fn load_profiles_store(path: &Path) -> Vec<ProfileRecord> {
 
 /// Persists `profiles.json` atomically-cleanly to disk.
 pub fn save_profiles_store(path: &Path, records: &[ProfileRecord]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let json = serde_json::to_string_pretty(records).map_err(|e| e.to_string())?;
-    std::fs::write(path, json).map_err(|e| e.to_string())
+    let json = serde_json::to_vec_pretty(records).map_err(|e| e.to_string())?;
+    crate::storage::write_atomic(path, &json).map_err(|e| e.to_string())
 }
 
 /// Synchronizes `profiles.json` with real directories in `profiles_dir` (auto-importing any
@@ -574,9 +571,20 @@ pub fn set_default_profile_record(
 
 /// Updates `last_used_at` timestamp for `profile_id`.
 pub fn touch_profile_last_used(profiles_store_path: &Path, profile_id: &str) {
+    touch_profiles_last_used(profiles_store_path, |id| id == profile_id);
+}
+
+pub fn touch_profiles_last_used(profiles_store_path: &Path, was_used: impl Fn(&str) -> bool) {
     let mut records = load_profiles_store(profiles_store_path);
-    if let Some(rec) = records.iter_mut().find(|r| r.id == profile_id) {
-        rec.last_used_at = unix_now_secs();
+    let now = unix_now_secs();
+    let mut changed = false;
+    for record in &mut records {
+        if was_used(&record.id) && record.last_used_at < now {
+            record.last_used_at = now;
+            changed = true;
+        }
+    }
+    if changed {
         let _ = save_profiles_store(profiles_store_path, &records);
     }
 }
@@ -602,7 +610,8 @@ pub fn find_profile_record(
     let records = sync_profiles_store(profiles_dir, profiles_store_path, legacy_names_path, None);
     records
         .iter()
-        .find(|r| r.id == id_or_name || r.name.eq_ignore_ascii_case(id_or_name))
+        .find(|r| r.id == id_or_name)
+        .or_else(|| records.iter().find(|r| r.name.eq_ignore_ascii_case(id_or_name)))
         .cloned()
 }
 
@@ -1056,9 +1065,8 @@ mod tests {
     #[test]
     fn write_profile_local_state_dns_preserves_existing_keys_and_updates_doh() {
         let base = std::env::temp_dir().join(format!("roletab_dns_{}", Uuid::new_v4().simple()));
-        let eb_dir = base.join("EBWebView");
-        std::fs::create_dir_all(&eb_dir).unwrap();
-        let ls_path = eb_dir.join("Local State");
+        let ls_path = webview_local_state_path(&base);
+        std::fs::create_dir_all(ls_path.parent().unwrap()).unwrap();
         std::fs::write(&ls_path, r#"{"network_time":{"abc":123}}"#).unwrap();
 
         write_profile_local_state_dns(&base, Some("https://cloudflare-dns.com/dns-query")).unwrap();

@@ -1,15 +1,18 @@
 //! Per-profile encrypted Password Vault using AEAD ChaCha20-Poly1305 (`BRV2`) by default
-//! with a 256-bit master vault key sealed via Windows DPAPI (`CryptProtectData`),
-//! stored outside the WebView2 user data directory (`%APPDATA%\com.browserin.browser\passwords`).
+//! The master key uses Windows DPAPI or the native desktop's OS credential store.
 
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop};
+#[cfg(not(windows))]
+use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -31,13 +34,31 @@ struct ProfilePasswordVault {
     never_origins: Vec<String>,
 }
 
+impl Drop for ProfilePasswordVault {
+    fn drop(&mut self) {
+        for entry in &mut self.entries {
+            entry.password.zeroize();
+        }
+    }
+}
+
+#[cfg(windows)]
 const VAULT_ENTROPY: &[u8] = b"RoleTab.PasswordVault.v1";
+#[cfg(windows)]
 const VAULT_KEY_ENTROPY: &[u8] = b"Browserin.VaultKey.v2";
 const VAULT_V2_MAGIC: &[u8; 4] = b"BRV2";
 const VAULT_V2_NONCE_LEN: usize = 12;
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 struct VaultKeyGuard([u8; 32]);
+
+/// Native secure storage for the shared vault's master key.
+#[cfg(not(windows))]
+pub trait VaultKeyStore: Send + Sync {
+    /// Return `None` only when the credential store is available and the key is absent.
+    fn load(&self) -> Result<Option<Zeroizing<[u8; 32]>>, String>;
+    fn store(&self, key: &[u8; 32]) -> Result<(), String>;
+}
 
 /// Normalizes an existing `http://` or `https://` URL down to its origin (`scheme://host[:port]`).
 pub fn normalize_password_origin(raw: &str) -> Option<String> {
@@ -189,16 +210,6 @@ fn unseal_os_vault_key(sealed: &[u8]) -> Result<VaultKeyGuard, String> {
     Ok(VaultKeyGuard(key))
 }
 
-#[cfg(not(windows))]
-fn seal_os_vault_key(_raw: &[u8; 32]) -> Result<Vec<u8>, String> {
-    Err("Penyegelan kunci brankas kata sandi belum tersedia di OS ini.".to_string())
-}
-
-#[cfg(not(windows))]
-fn unseal_os_vault_key(_sealed: &[u8]) -> Result<VaultKeyGuard, String> {
-    Err("Pembukaan kunci brankas kata sandi belum tersedia di OS ini.".to_string())
-}
-
 fn encrypt_vault_v2(key: &VaultKeyGuard, plain: &[u8]) -> Result<Vec<u8>, String> {
     let mut nonce_bytes = [0_u8; VAULT_V2_NONCE_LEN];
     getrandom::getrandom(&mut nonce_bytes)
@@ -229,60 +240,56 @@ fn decrypt_vault_v2(key: &VaultKeyGuard, blob: &[u8]) -> Result<Vec<u8>, String>
         .map_err(|_| "Gagal membuka atau memverifikasi integritas brankas kata sandi.".to_string())
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-    if std::fs::rename(&tmp, path).is_err() {
-        std::fs::write(path, bytes).map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_file(&tmp);
+fn decode_vault_json(mut plain: Vec<u8>) -> Result<ProfilePasswordVault, String> {
+    let vault = serde_json::from_slice(&plain);
+    plain.zeroize();
+    vault.map_err(|_| "Format isi brankas kata sandi tidak valid.".to_string())
+}
+
+fn verify_safe_key_creation(dir: &Path) -> Result<(), String> {
+    // Only verified legacy DPAPI vaults can be migrated without the original master key.
+    match fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let path = entry.map_err(|error| error.to_string())?.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("vault") {
+                    continue;
+                }
+                let cipher = fs::read(path).map_err(|error| error.to_string())?;
+                if cipher.starts_with(VAULT_V2_MAGIC)
+                    || dpapi_unprotect(&cipher).and_then(decode_vault_json).is_err()
+                {
+                    return Err(
+                        "Kunci brankas tidak ditemukan. Pulihkan kunci asli untuk membuka data.".into(),
+                    );
+                }
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => (),
+        Err(error) => return Err(error.to_string()),
     }
     Ok(())
 }
 
-fn load_or_create_vault_key(dir: &Path) -> Result<VaultKeyGuard, String> {
-    let key_path = dir.join("vault.key");
-    if let Ok(sealed) = std::fs::read(&key_path) {
-        return unseal_os_vault_key(&sealed);
-    }
-    let mut raw = [0_u8; 32];
-    getrandom::getrandom(&mut raw)
-        .map_err(|e| format!("Gagal menghasilkan kunci master vault: {e}"))?;
-    let sealed_res = seal_os_vault_key(&raw);
-    let guard = VaultKeyGuard(raw);
-    raw.zeroize();
-    let sealed = sealed_res?;
-    write_atomic(&key_path, &sealed)?;
-    Ok(guard)
-}
-
-fn load_vault(path: &Path, key: Option<&VaultKeyGuard>) -> ProfilePasswordVault {
-    let Ok(cipher) = std::fs::read(path) else {
-        return ProfilePasswordVault::default();
+fn load_vault(path: &Path, key: &VaultKeyGuard) -> Result<ProfilePasswordVault, String> {
+    let cipher = match fs::read(path) {
+        Ok(cipher) => cipher,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Ok(ProfilePasswordVault::default());
+        }
+        Err(error) => return Err(error.to_string()),
     };
-    if cipher.starts_with(VAULT_V2_MAGIC) {
-        let Some(k) = key else {
-            return ProfilePasswordVault::default();
-        };
-        let Ok(mut plain) = decrypt_vault_v2(k, &cipher) else {
-            return ProfilePasswordVault::default();
-        };
-        let parsed = serde_json::from_slice(&plain).unwrap_or_default();
-        plain.zeroize();
-        return parsed;
-    }
-    // Legacy v1 (DPAPI-wrapped JSON): decrypt and auto-upgrade in place to AEAD BRV2.
-    let Ok(mut plain) = dpapi_unprotect(&cipher) else {
-        return ProfilePasswordVault::default();
+    let legacy = !cipher.starts_with(VAULT_V2_MAGIC);
+    let plain = if legacy {
+        dpapi_unprotect(&cipher)?
+    } else {
+        decrypt_vault_v2(key, &cipher)?
     };
-    let parsed: ProfilePasswordVault = serde_json::from_slice(&plain).unwrap_or_default();
-    plain.zeroize();
-    if let Some(k) = key {
-        let _ = save_vault(path, k, &parsed);
+    let vault = decode_vault_json(plain)?;
+    if legacy {
+        let _ = save_vault(path, key, &vault);
     }
-    parsed
+    Ok(vault)
 }
 
 fn save_vault(path: &Path, key: &VaultKeyGuard, vault: &ProfilePasswordVault) -> Result<(), String> {
@@ -290,12 +297,14 @@ fn save_vault(path: &Path, key: &VaultKeyGuard, vault: &ProfilePasswordVault) ->
     let cipher_res = encrypt_vault_v2(key, &json);
     json.zeroize();
     let cipher = cipher_res?;
-    write_atomic(path, &cipher)
+    crate::storage::write_atomic(path, &cipher).map_err(|error| error.to_string())
 }
 
 /// Manages AEAD-encrypted (`ChaCha20-Poly1305`) per-profile credential vaults (`<dir>/<profile_id>.vault`).
 pub struct PasswordVaultManager {
     dir: PathBuf,
+    #[cfg(not(windows))]
+    key_store: Option<Box<dyn VaultKeyStore>>,
     vault_key: Mutex<Option<VaultKeyGuard>>,
     vaults: Mutex<HashMap<String, ProfilePasswordVault>>,
 }
@@ -304,8 +313,18 @@ impl PasswordVaultManager {
     pub fn new(dir: PathBuf) -> Self {
         Self {
             dir,
+            #[cfg(not(windows))]
+            key_store: None,
             vault_key: Mutex::new(None),
             vaults: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn with_key_store(dir: PathBuf, store: impl VaultKeyStore + 'static) -> Self {
+        Self {
+            key_store: Some(Box::new(store)),
+            ..Self::new(dir)
         }
     }
 
@@ -315,9 +334,9 @@ impl PasswordVaultManager {
 
     /// Evicts in-memory plaintext credentials and zeroizes the cached vault key (e.g. when locking browser).
     pub fn clear_memory_cache(&self) {
-        self.vaults.lock().unwrap().clear();
-        let mut kg = self.vault_key.lock().unwrap();
-        *kg = None;
+        let mut vaults = self.vaults.lock().unwrap();
+        vaults.clear();
+        *self.vault_key.lock().unwrap() = None;
     }
 
     fn get_or_load_key(&self) -> Result<VaultKeyGuard, String> {
@@ -325,9 +344,47 @@ impl PasswordVaultManager {
         if let Some(ref k) = *kg {
             return Ok(k.clone());
         }
-        let loaded = load_or_create_vault_key(&self.dir)?;
+        let loaded = match self.load_key()? {
+            Some(key) => key,
+            None => {
+                verify_safe_key_creation(&self.dir)?;
+                let mut key = VaultKeyGuard([0; 32]);
+                getrandom::getrandom(&mut key.0)
+                    .map_err(|e| format!("Gagal menghasilkan kunci master vault: {e}"))?;
+                self.store_key(&key)?;
+                key
+            }
+        };
         *kg = Some(loaded.clone());
         Ok(loaded)
+    }
+
+    #[cfg(windows)]
+    fn load_key(&self) -> Result<Option<VaultKeyGuard>, String> {
+        match fs::read(self.dir.join("vault.key")) {
+            Ok(sealed) => unseal_os_vault_key(&sealed).map(Some),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    #[cfg(windows)]
+    fn store_key(&self, key: &VaultKeyGuard) -> Result<(), String> {
+        let sealed = seal_os_vault_key(&key.0)?;
+        crate::storage::write_atomic(&self.dir.join("vault.key"), &sealed)
+            .map_err(|error| error.to_string())
+    }
+
+    #[cfg(not(windows))]
+    fn load_key(&self) -> Result<Option<VaultKeyGuard>, String> {
+        let store = self.key_store.as_ref().ok_or("Penyimpanan kunci aman tidak tersedia.")?;
+        Ok(store.load()?.map(|key| VaultKeyGuard(*key)))
+    }
+
+    #[cfg(not(windows))]
+    fn store_key(&self, key: &VaultKeyGuard) -> Result<(), String> {
+        let store = self.key_store.as_ref().ok_or("Penyimpanan kunci aman tidak tersedia.")?;
+        store.store(&key.0)
     }
 
     fn file_for(&self, profile_id: &str) -> PathBuf {
@@ -347,50 +404,61 @@ impl PasswordVaultManager {
     fn with_vault<T>(
         &self,
         profile_id: &str,
-        f: impl FnOnce(&mut ProfilePasswordVault, &Path, Option<&VaultKeyGuard>) -> T,
-    ) -> T {
+        f: impl FnOnce(&mut ProfilePasswordVault, &Path, &VaultKeyGuard) -> Result<T, String>,
+    ) -> Result<T, String> {
         let path = self.file_for(profile_id);
-        let key_opt = self.get_or_load_key().ok();
-        let mut guard = self.vaults.lock().unwrap();
-        let vault = guard
-            .entry(profile_id.to_string())
-            .or_insert_with(|| load_vault(&path, key_opt.as_ref()));
-        f(vault, &path, key_opt.as_ref())
+        let mut vaults = self.vaults.lock().unwrap();
+        let key = self.get_or_load_key()?;
+        let vault = match vaults.entry(profile_id.to_string()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(load_vault(&path, &key)?),
+        };
+        let result = f(vault, &path, &key);
+        if result.is_err() {
+            vaults.remove(profile_id);
+        }
+        result
     }
 
     pub fn list_for_profile(&self, profile_id: &str) -> Vec<SavedPasswordEntry> {
-        self.with_vault(profile_id, |v, _, _| {
-            let mut out = v.entries.clone();
-            out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-            out
-        })
+        self.inspect_profile(profile_id, None).unwrap_or_default().0
     }
 
     pub fn list_for_origin(&self, profile_id: &str, url_or_origin: &str) -> Vec<SavedPasswordEntry> {
-        let Some(origin) = normalize_password_origin(url_or_origin) else {
-            return Vec::new();
-        };
+        self.inspect_profile(profile_id, Some(url_or_origin))
+            .unwrap_or_default()
+            .0
+    }
+
+    pub fn inspect_profile(
+        &self,
+        profile_id: &str,
+        url_or_origin: Option<&str>,
+    ) -> Result<(Vec<SavedPasswordEntry>, usize), String> {
+        let origin = url_or_origin.and_then(normalize_password_origin);
         self.with_vault(profile_id, |v, _, _| {
             let mut out: Vec<SavedPasswordEntry> = v
                 .entries
                 .iter()
-                .filter(|e| e.origin == origin)
+                .filter(|e| url_or_origin.is_none() || origin.as_ref() == Some(&e.origin))
                 .cloned()
                 .collect();
             out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-            out
+            Ok((out, v.never_origins.len()))
         })
     }
 
     pub fn never_count(&self, profile_id: &str) -> usize {
-        self.with_vault(profile_id, |v, _, _| v.never_origins.len())
+        self.with_vault(profile_id, |v, _, _| Ok(v.never_origins.len()))
+            .unwrap_or_default()
     }
 
     pub fn is_origin_never_saved(&self, profile_id: &str, url_or_origin: &str) -> bool {
         let Some(origin) = normalize_password_origin(url_or_origin) else {
             return true;
         };
-        self.with_vault(profile_id, |v, _, _| v.never_origins.contains(&origin))
+        self.with_vault(profile_id, |v, _, _| Ok(v.never_origins.contains(&origin)))
+            .unwrap_or(false)
     }
 
     pub fn has_exact_credential(
@@ -405,10 +473,11 @@ impl PasswordVaultManager {
         };
         let user = username.trim();
         self.with_vault(profile_id, |v, _, _| {
-            v.entries
-                .iter()
-                .any(|e| e.origin == origin && e.username == user && e.password == password)
+            Ok(v.entries.iter().any(|e| {
+                e.origin == origin && e.username == user && e.password == password
+            }))
         })
+        .unwrap_or_default()
     }
 
     pub fn mark_origin_never_save(
@@ -420,10 +489,9 @@ impl PasswordVaultManager {
             return Ok(());
         };
         self.with_vault(profile_id, |v, path, key| {
-            let k = key.ok_or_else(|| "Kunci vault tidak tersedia.".to_string())?;
             if !v.never_origins.contains(&origin) {
                 v.never_origins.push(origin);
-                save_vault(path, k, v)?;
+                save_vault(path, key, v)?;
             }
             Ok(())
         })
@@ -431,10 +499,9 @@ impl PasswordVaultManager {
 
     pub fn clear_never_origins(&self, profile_id: &str) -> Result<(), String> {
         self.with_vault(profile_id, |v, path, key| {
-            let k = key.ok_or_else(|| "Kunci vault tidak tersedia.".to_string())?;
             if !v.never_origins.is_empty() {
                 v.never_origins.clear();
-                save_vault(path, k, v)?;
+                save_vault(path, key, v)?;
             }
             Ok(())
         })
@@ -457,7 +524,6 @@ impl PasswordVaultManager {
             return Err("Kata sandi wajib diisi".to_string());
         }
         self.with_vault(profile_id, |v, path, key| {
-            let k = key.ok_or_else(|| "Kunci vault tidak tersedia.".to_string())?;
             v.never_origins.retain(|o| o != &origin);
             let entry = if let Some(existing) = v
                 .entries
@@ -479,18 +545,17 @@ impl PasswordVaultManager {
                 v.entries.push(item.clone());
                 item
             };
-            save_vault(path, k, v)?;
+            save_vault(path, key, v)?;
             Ok(entry)
         })
     }
 
     pub fn delete_entry(&self, profile_id: &str, entry_id: &str) -> Result<(), String> {
         self.with_vault(profile_id, |v, path, key| {
-            let k = key.ok_or_else(|| "Kunci vault tidak tersedia.".to_string())?;
             let before = v.entries.len();
             v.entries.retain(|e| e.id != entry_id);
             if v.entries.len() != before {
-                save_vault(path, k, v)?;
+                save_vault(path, key, v)?;
             }
             Ok(())
         })
@@ -498,15 +563,15 @@ impl PasswordVaultManager {
 
     pub fn clear_profile(&self, profile_id: &str) -> Result<(), String> {
         self.with_vault(profile_id, |v, path, key| {
-            let k = key.ok_or_else(|| "Kunci vault tidak tersedia.".to_string())?;
             v.entries.clear();
             v.never_origins.clear();
-            save_vault(path, k, v)
+            save_vault(path, key, v)
         })
     }
 
     pub fn remove_profile(&self, profile_id: &str) {
-        self.vaults.lock().unwrap().remove(profile_id);
+        let mut vaults = self.vaults.lock().unwrap();
+        vaults.remove(profile_id);
         let p = self.file_for(profile_id);
         if p.exists() {
             let _ = std::fs::remove_file(p);
@@ -684,6 +749,7 @@ mod tests {
         assert!(normalize_manual_password_origin("bad host").is_err());
     }
 
+    #[cfg(windows)]
     #[test]
     fn dpapi_roundtrip_and_tamper_rejection() {
         let plain = b"{\"secret\":\"s3cr3t-pass!\"}";
@@ -694,6 +760,7 @@ mod tests {
         assert!(dpapi_unprotect(b"not-valid-dpapi").is_err());
     }
 
+    #[cfg(windows)]
     #[test]
     fn vault_isolates_profiles_encrypts_disk_and_manages_never_origins() {
         let base = std::env::temp_dir().join(format!("roletab_vault_{}", Uuid::new_v4().simple()));
@@ -788,16 +855,22 @@ mod tests {
             should_prompt_password_save(&mgr, true, false, "p1", "https://a.test/login", "u", "p"),
             Some("https://a.test".into())
         );
-        mgr.upsert_credential("p1", "https://a.test", "u", "p", 1).unwrap();
-        assert_eq!(
-            should_prompt_password_save(&mgr, true, false, "p1", "https://a.test/login", "u", "p"),
-            None
-        );
+        let saved = mgr.upsert_credential("p1", "https://a.test", "u", "p", 1);
+        #[cfg(not(windows))]
+        assert!(saved.is_err());
+        #[cfg(windows)]
+        {
+            saved.unwrap();
+            assert_eq!(
+                should_prompt_password_save(&mgr, true, false, "p1", "https://a.test/login", "u", "p"),
+                None
+            );
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn aead_v2_rejects_tamper_and_upgrades_legacy_v1_dpapi_vault() {
+    fn aead_v2_rejects_tamper() {
         let key = VaultKeyGuard([7_u8; 32]);
         let plain = b"{\"entries\":[],\"neverOrigins\":[]}";
         let mut blob = encrypt_vault_v2(&key, plain).unwrap();
@@ -808,7 +881,79 @@ mod tests {
         let last = blob.len() - 1;
         blob[last] ^= 0x01;
         assert!(decrypt_vault_v2(&key, &blob).is_err());
+    }
 
+    #[cfg(windows)]
+    #[test]
+    fn unreadable_vaults_are_preserved_and_can_be_retried() {
+        let base = std::env::temp_dir().join(format!("browserin-vault-{}", Uuid::new_v4()));
+        let manager = PasswordVaultManager::new(base.clone());
+        manager
+            .upsert_credential("first", "https://site.test", "qa", "original", 1)
+            .unwrap();
+        let path = base.join("first.vault");
+        let original = fs::read(&path).unwrap();
+        let mut corrupt = original.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        manager.clear_memory_cache();
+        fs::write(&path, &corrupt).unwrap();
+        assert!(manager.inspect_profile("first", None).is_err());
+        assert!(manager
+            .upsert_credential("first", "https://site.test", "qa", "replacement", 2)
+            .is_err());
+        assert_eq!(fs::read(&path).unwrap(), corrupt);
+        fs::write(&path, &original).unwrap();
+        assert_eq!(manager.list_for_profile("first")[0].password, "original");
+
+        let key_path = base.join("vault.key");
+        let key_backup = fs::read(&key_path).unwrap();
+        manager.clear_memory_cache();
+        fs::remove_file(&key_path).unwrap();
+        assert!(manager
+            .upsert_credential("another", "https://site.test", "qa", "new", 3)
+            .is_err());
+        assert!(!key_path.exists());
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        corrupt[0] ^= 1;
+        fs::write(&path, &corrupt).unwrap();
+        assert!(manager.inspect_profile("another", None).is_err());
+        assert!(!key_path.exists());
+        assert_eq!(fs::read(&path).unwrap(), corrupt);
+
+        fs::write(&path, &original).unwrap();
+        fs::write(&key_path, key_backup).unwrap();
+        assert_eq!(manager.list_for_profile("first")[0].password, "original");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_replacement_does_not_leave_credential_in_cache() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let base = std::env::temp_dir().join(format!("browserin-vault-{}", Uuid::new_v4()));
+        let manager = PasswordVaultManager::new(base.clone());
+        manager
+            .upsert_credential("first", "https://site.test", "qa", "original", 1)
+            .unwrap();
+        // A reader that does not share delete blocks the atomic replacement on Windows.
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(base.join("first.vault"))
+            .unwrap();
+        assert!(manager
+            .upsert_credential("first", "https://site.test", "qa", "replacement", 2)
+            .is_err());
+        assert_eq!(manager.list_for_profile("first")[0].password, "original");
+        drop(handle);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn upgrades_legacy_v1_dpapi_vault() {
         // Legacy v1 DPAPI vault file auto-upgrades to BRV2 on first load.
         let base = std::env::temp_dir().join(format!("roletab_v1_upg_{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&base).unwrap();
