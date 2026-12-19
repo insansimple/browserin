@@ -1,0 +1,83 @@
+# Build, Verify, and Release
+
+[Bahasa Indonesia](id/RILIS.md) | [Platform Support](PLATFORMS.md)
+
+## 1. Unified Cross-Platform Release Flow (`ports/desktop-cef`)
+
+Browserin builds and ships one unified desktop application across **Windows (`x64`)**, **Linux (`x64`)**, and **macOS (`arm64`)** from `ports/desktop-cef/` (using workspace crate `roletab_core` in `core/`).
+
+### Prerequisites
+
+- **All platforms**: Stable Rust toolchain matching `ports/desktop-cef/Cargo.lock`, plus `CEF_PATH` pointing to an extracted CEF binary distribution matching `cef-dll-sys` (see [CONTRIBUTING.md](../CONTRIBUTING.md)).
+- **Windows (`x64`)**: Visual Studio Build Tools x64 (MSVC), Windows SDK, and Inno Setup 6 (`iscc`) for installer generation.
+- **Linux (`x64`)**: `libgtk-3-dev`, `libnss3-dev`, `libasound2-dev`, `libxtst-dev`, `dpkg-deb`, and desktop packaging utilities.
+- **macOS (`arm64`)**: Xcode Command Line Tools (`MACOSX_DEPLOYMENT_TARGET=14.0`).
+
+### Local Verification & Packaging
+
+Run unit tests, lints, and runtime bundling from `ports/desktop-cef/`:
+
+```sh
+cargo test --locked
+cargo clippy --all-targets --locked
+cargo run --locked --bin bundle-app -- --release -o dist
+```
+
+Assemble platform installers and archives inside `ports/desktop-cef/`:
+
+- **Windows (`x64`)**: Compress `dist/` into `dist-packages/Browserin-win-x64.zip` and build the per-user installer with `iscc packaging/browserin-cef.iss` (`dist-packages/Browserin-win-x64-setup.exe`).
+- **Linux (`x64` `.deb`)**: Run `bash packaging/package-cef.sh <version>` to package `/opt/browserin/`, `/usr/bin/browserin`, desktop entry, icon, and notices into `dist-packages/Browserin-linux-x64.deb`.
+- **macOS (`arm64` `.dmg`)**: Run `bash packaging/package-cef.sh <version>` to assemble `Browserin.app` with helpers and icons into `dist-packages/Browserin-macos-arm64.dmg`. Public macOS releases should be signed with an **Apple Developer ID** certificate and **notarized** (`notarytool`) before distribution so Gatekeeper does not block launch.
+
+To verify clean installation, automatic non-destructive `v1.1.x` -> `v2.0` profile migration (preserving original `com.browserin.browser` data + `backups/v1-pre-cef` for rollback), upgrade, and uninstall on each OS:
+
+```sh
+python3 packaging/verify-lifecycle.py <package-path> --version <version>
+```
+
+### CI & Draft Release Workflows
+
+- **Tag releases (`v*`)**: Pushing a `v*` tag triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml), which builds and packages Windows (`x64` ZIP + Setup EXE), Linux (`x64` `.deb`), and macOS (`arm64` `.dmg`), generates unified SHA-256 checksums (`SHA256SUMS.txt`), and creates a GitHub Draft Release (with `-rc.N` / `-beta` / `-alpha` marked as prerelease).
+- **Cross-OS runtime & isolation probe**: Run [`.github/workflows/cef-probe.yml`](../.github/workflows/cef-probe.yml) manually (`workflow_dispatch`) to qualify profile/Ephemeral cookie isolation, password capture, and upgrade lifecycle across Windows, Ubuntu, and macOS runners.
+- **Continuous checks**: [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs on pushes/PRs to `main` and [`.github/workflows/advisories.yml`](../.github/workflows/advisories.yml) runs `cargo-audit` weekly.
+
+## 2. Pre-Publish Release Checklist
+
+1. Confirm all CI jobs and `cef-probe.yml` pass on the exact release commit.
+2. Verify `--version` / Windows `ProductVersion` and `SHA256SUMS.txt` hashes (`Get-FileHash -Algorithm SHA256`, `sha256sum`, or `shasum -a 256`) on downloaded artifacts.
+3. Smoke-test each target OS with disposable profile data: multi-profile cookie separation, Ephemeral tab cleanup, Developer Toolbox Dual-View / Mobile Sim reset to Desktop Normal, password prompt lock/unlock, downloads, bookmarks, and upgrade/rollback migration.
+4. For major/minor stable releases, verify keyboard navigation, 100-200% DPI scaling, narrow layouts, and cold-start / memory baselines against the previous release.
+5. Publish prereleases (`-rc.N`) first before promoting the GitHub Draft Release to latest.
+
+---
+
+## 3. Legacy `v1.1.x` Reference (Archived Architecture)
+
+> Note: Releases up through `v1.1.0` shipped separate per-OS crates (`desktop/` on Windows and `ports/desktop/` on Linux/macOS) with `packaging/windows/browserin.iss` and `packaging/unix/package.sh`. Those instructions are retained below only for reproducing or rolling back `v1.1.x` builds.
+
+### Legacy Windows (`desktop/`)
+
+```powershell
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked
+cargo build --release -p browserin --locked
+iscc packaging/windows/browserin.iss
+```
+
+Benchmark / lifecycle scripts for legacy comparisons:
+
+```powershell
+python packaging/windows/benchmark.py .\baseline\Browserin-win-x64.exe .\candidate\Browserin-win-x64.exe --pairs 5
+python packaging/unix/lifecycle.py .\baseline\Browserin-win-x64-setup.exe .\candidate\Browserin-win-x64-setup.exe --official
+```
+
+### Legacy Unix (`ports/desktop/` - `browserin-webkit`)
+
+```sh
+cargo test --locked -p roletab_core -p browserin-webkit
+cargo clippy --locked -p browserin-webkit --all-targets
+BROWSERIN_BUILD_VERSION=1.1.0-rc.5 cargo build --release --locked -p browserin-webkit
+bash packaging/unix/package.sh 1.1.0-rc.5
+```
+
+For rollback from `v2.0` to `v1.1.x`, close Browserin completely, verify the pre-migration snapshot in `backups/v1-pre-cef` inside the data directory, reinstall the previous package, and confirm profile isolation on a disposable copy first.
