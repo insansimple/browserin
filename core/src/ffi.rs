@@ -437,14 +437,18 @@ pub fn dispatch_on_context(core: &CoreContext, op: &str, payload: Value) -> Resu
             if core.lock.is_locked() {
                 return Err("Browser sedang terkunci.".to_string());
             }
-            let pid = payload["profileId"].as_str().unwrap_or_default();
-            let entries = match payload["origin"].as_str().filter(|s| !s.trim().is_empty()) {
-                Some(orig) => core.passwords.list_for_origin(pid, orig),
-                None => core.passwords.list_for_profile(pid),
+            #[cfg(windows)]
+            let (entries, never_count) = {
+                let pid = payload["profileId"].as_str().unwrap_or_default();
+                let origin = payload["origin"].as_str().filter(|s| !s.trim().is_empty());
+                core.passwords.inspect_profile(pid, origin)?
             };
+            #[cfg(not(windows))]
+            let (entries, never_count) = (Vec::<crate::passwords::SavedPasswordEntry>::new(), 0);
             Ok(json!({
                 "entries": entries,
-                "neverCount": core.passwords.never_count(pid),
+                "neverCount": never_count,
+                "available": cfg!(windows),
                 "vaultFormat": core.passwords.vault_format_label(),
             }))
         }
@@ -949,16 +953,21 @@ mod tests {
             &ctx,
             "password_upsert",
             json!({ "profileId": pid2, "origin": "https://portal.test/login", "username": "qa", "password": "secret" }),
-        )
-        .unwrap();
-        let entry_id = saved["id"].as_str().unwrap().to_string();
+        );
+        #[cfg(not(windows))]
+        assert!(saved.is_err());
+        #[cfg(windows)]
+        let entry_id = saved.unwrap()["id"].as_str().unwrap().to_string();
         let list = dispatch_on_context(
             &ctx,
             "password_list",
             json!({ "profileId": pid2 }),
         )
         .unwrap();
-        assert_eq!(list["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(list["available"], cfg!(windows));
+        #[cfg(not(windows))]
+        assert!(list["entries"].as_array().unwrap().is_empty());
+        #[cfg(windows)]
         assert_eq!(list["entries"][0]["id"], entry_id);
 
         dispatch_on_context(&ctx, "profile_delete_disk", json!({ "profileId": pid2 })).unwrap();
@@ -1005,12 +1014,12 @@ mod tests {
         // Default vault encryption works before browser lock is enabled, and lock gates vault access
         let p3 = dispatch_on_context(&ctx, "profile_create", json!({ "name": "Ops" })).unwrap();
         let pid3 = p3["id"].as_str().unwrap().to_string();
-        dispatch_on_context(
+        let ops_saved = dispatch_on_context(
             &ctx,
             "password_upsert",
             json!({ "profileId": pid3, "origin": "https://ops.test", "username": "op", "password": "secret-ops" }),
-        )
-        .unwrap();
+        );
+        assert_eq!(ops_saved.is_ok(), cfg!(windows));
         dispatch_on_context(
             &ctx,
             "lock_setup",
@@ -1026,11 +1035,11 @@ mod tests {
         );
         dispatch_on_context(&ctx, "lock_unlock", json!({ "password": "master-lock" })).unwrap();
         let ops_pw = dispatch_on_context(&ctx, "password_list", json!({ "profileId": pid3 })).unwrap();
-        assert_eq!(ops_pw["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(ops_pw["entries"].as_array().unwrap().len(), usize::from(cfg!(windows)));
         dispatch_on_context(&ctx, "lock_disable", json!({ "oldPassword": "master-lock" })).unwrap();
         // Disabling browser lock never deletes default-encrypted saved passwords
         let ops_after = dispatch_on_context(&ctx, "password_list", json!({ "profileId": pid3 })).unwrap();
-        assert_eq!(ops_after["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(ops_after["entries"].as_array().unwrap().len(), usize::from(cfg!(windows)));
 
         // AppMode gating + Developer Toolbox catalog via FFI
         let m0 = dispatch_on_context(&ctx, "app_get_mode", json!({})).unwrap();
