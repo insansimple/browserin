@@ -32,7 +32,7 @@ use roletab_core::state::{
 use roletab_core::torrent::{is_magnet_uri, is_torrent_mime_or_path, parse_torrent_file_info};
 #[cfg(windows)]
 use roletab_core::updater::download_windows_update;
-use roletab_core::updater::{check_latest_windows_release, UpdateCheckResult};
+use roletab_core::updater::{check_latest_release, current_target_os, UpdateCheckResult};
 
 use crate::config::{cef_profile_dir_under, default_window_size, APP_TITLE};
 use crate::isolation_probe::{
@@ -244,7 +244,7 @@ enum UiEvent {
     Accelerator(c_int),
     WindowResized(Size),
     WindowMoved,
-    ShellPaneLoaded,
+    ShellPaneLoaded(Frame),
     ShellRendered(usize),
     ProfileContextReady {
         profile_id: String,
@@ -337,7 +337,7 @@ enum NativeMenuAction {
 
 enum BgEvent {
     AdblockBlocked,
-    UpdateChecked(Result<UpdateCheckResult, String>),
+    UpdateChecked(Box<Result<UpdateCheckResult, String>>),
     #[cfg(windows)]
     UpdateDownloadProgress {
         downloaded: u64,
@@ -405,7 +405,7 @@ fn drain_all_ui_work() {
         for bg in bg_batch {
             let ui_ev = match bg {
                 BgEvent::AdblockBlocked => UiEvent::AdblockBlocked,
-                BgEvent::UpdateChecked(r) => UiEvent::UpdateChecked(r),
+                BgEvent::UpdateChecked(r) => UiEvent::UpdateChecked(*r),
                 #[cfg(windows)]
                 BgEvent::UpdateDownloadProgress { downloaded, total } => {
                     UiEvent::UpdateDownloadProgress { downloaded, total }
@@ -522,7 +522,6 @@ fn apply_doh_to_context(ctx: &RequestContext, mode: &DnsMode, tpl: Option<&str>)
 wrap_request_context_handler! {
     struct ShellProfileContextHandler {
         profile_id: String,
-        sync_ready: Rc<RefCell<bool>>,
     }
 
     impl RequestContextHandler {
@@ -530,9 +529,6 @@ wrap_request_context_handler! {
             let Some(ctx) = request_context else {
                 return;
             };
-            if *self.sync_ready.borrow() {
-                return;
-            }
             push_ui_event(UiEvent::ProfileContextReady {
                 profile_id: self.profile_id.clone(),
                 ctx: ctx.clone(),
@@ -547,22 +543,20 @@ fn make_ephemeral_request_context() -> RequestContext {
         .expect("gagal membuat RequestContext ephemeral CEF")
 }
 
-fn make_profile_request_context_async(data_root: &Path, profile_id: &str) -> (RequestContext, bool) {
-    let dir = cef_profile_dir_under(data_root, profile_id)
-        .unwrap_or_else(|_| data_root.join("profiles").join(profile_id));
-    let _ = std::fs::create_dir_all(&dir);
+fn make_profile_request_context_async(
+    data_root: &Path,
+    profile_id: &str,
+) -> Result<RequestContext, String> {
+    let dir = cef_profile_dir_under(data_root, profile_id)?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let settings = RequestContextSettings {
         cache_path: CefString::from(dir.to_string_lossy().as_ref()),
         persist_session_cookies: 1,
         ..Default::default()
     };
-    let sync_ready = Rc::new(RefCell::new(false));
-    let mut handler =
-        ShellProfileContextHandler::new(profile_id.to_owned(), Rc::clone(&sync_ready));
-    let ctx = request_context_create_context(Some(&settings), Some(&mut handler))
-        .expect("gagal membuat RequestContext profil CEF");
-    let is_ready = *sync_ready.borrow();
-    (ctx, is_ready)
+    let mut handler = ShellProfileContextHandler::new(profile_id.to_owned());
+    request_context_create_context(Some(&settings), Some(&mut handler))
+        .ok_or_else(|| "Gagal membuat konteks profil CEF.".to_owned())
 }
 
 wrap_task! {
@@ -1238,18 +1232,15 @@ impl ShellHost {
                 .or_default()
                 .push((tab_id, url.to_owned()));
             if !self.initializing_contexts.contains_key(profile_id) {
-                let (ctx, ready) =
-                    make_profile_request_context_async(&self.state.data_root, profile_id);
-                if ready {
-                    self.apply_context_network_prefs(profile_id, &ctx);
-                    self.profile_contexts.insert(profile_id.to_owned(), ctx.clone());
-                    if let Some(queued) = self.pending_profile_tabs.remove(profile_id) {
-                        for (qid, qurl) in queued {
-                            self.attach_tab_browser_view(qid, &qurl, ctx.clone());
-                        }
+                match make_profile_request_context_async(&self.state.data_root, profile_id) {
+                    Ok(ctx) => {
+                        self.initializing_contexts.insert(profile_id.to_owned(), ctx);
                     }
-                } else {
-                    self.initializing_contexts.insert(profile_id.to_owned(), ctx);
+                    Err(error) => {
+                        self.pending_profile_tabs.remove(profile_id);
+                        self.state.profile_error = Some(error);
+                        self.push_snapshot();
+                    }
                 }
             }
         }
@@ -1405,6 +1396,20 @@ impl ShellHost {
         } else {
             0
         };
+
+        // Adding a BrowserView to a window starts a renderer. Keep simulation
+        // controls detached until the first Dual-View or Mobile Sim session.
+        if matches!(mode, 1 | 2) && View::from(&self.stage_bar_bv).parent_view().is_none() {
+            self.stage_panel.add_child_view_at(Some(&mut View::from(&self.stage_bar_bv)), 0);
+            for (panel, top, bottom) in [
+                (&self.monitor_bezel_panel, &self.mon_top_bv, &self.mon_bot_bv),
+                (&self.phone_bezel_panel, &self.phone_top_bv, &self.phone_bot_bv),
+            ] {
+                panel.add_child_view_at(Some(&mut View::from(top)), 0);
+                panel.add_child_view(Some(&mut View::from(bottom)));
+            }
+            self.phone_inner_panel.add_child_view(Some(&mut View::from(&self.vk_bv)));
+        }
 
         if let Some(aid) = aid_opt {
             let active_bv = if mode == 3 {
@@ -1794,13 +1799,18 @@ impl ShellHost {
 
         View::from(&self.shell_top_bv).set_visible(if locked || dom_fs { 0 } else { 1 });
         View::from(&self.body_panel).set_visible(if locked { 0 } else { 1 });
+        if locked && View::from(&self.lock_bv).parent_view().is_none() {
+            self.root_panel.add_child_view(Some(&mut View::from(&self.lock_bv)));
+        }
         View::from(&self.lock_bv).set_visible(if locked { 1 } else { 0 });
 
         if locked {
             self.root_layout.set_flex_for_view(Some(&mut View::from(&self.lock_bv)), 1);
             self.root_layout.set_flex_for_view(Some(&mut View::from(&self.body_panel)), 0);
         } else {
-            self.root_layout.set_flex_for_view(Some(&mut View::from(&self.lock_bv)), 0);
+            if View::from(&self.lock_bv).parent_view().is_some() {
+                self.root_layout.set_flex_for_view(Some(&mut View::from(&self.lock_bv)), 0);
+            }
             self.root_layout.set_flex_for_view(Some(&mut View::from(&self.body_panel)), 1);
         }
 
@@ -1820,12 +1830,12 @@ impl ShellHost {
         let left_bounds = compute_drawer_overlay_rect(DrawerSide::Left, win_w, body_h, top_h);
         let right_bounds = compute_drawer_overlay_rect(DrawerSide::Right, win_w, body_h, top_h);
         let left_activated = sync_drawer_overlay(
-            self.left_overlay.as_ref(),
+            &self.window, &self.left_drawer_bv, &mut self.left_overlay,
             !locked && !dom_fs && self.state.left_drawer_open,
             left_bounds,
         );
         let right_activated = sync_drawer_overlay(
-            self.right_overlay.as_ref(),
+            &self.window, &self.right_drawer_bv, &mut self.right_overlay,
             !locked && !dom_fs && self.state.right_drawer.is_some(),
             right_bounds,
         );
@@ -1835,6 +1845,9 @@ impl ShellHost {
         let minimized = self.window.is_minimized() != 0;
         let client_b = self.window.client_area_bounds_in_screen();
         let main_hwnd = cef_handle_to_isize(self.window.window_handle());
+        if modal_open && !minimized && self.modal_win.is_none() {
+            self.modal_win = self.create_popup(&self.modal_bv, false, 440, 300);
+        }
         if let Some(mwin) = self.modal_win.as_ref() {
             let mwin_hwnd = cef_handle_to_isize(mwin.window_handle());
             if modal_open && !minimized {
@@ -1902,7 +1915,14 @@ impl ShellHost {
         }
     }
 
-    fn sync_suggest_overlay(&self) {
+    fn create_popup(&self, view: &BrowserView, menu: bool, width: i32, height: i32) -> Option<Window> {
+        let mut delegate = PopupOverlayWindowDelegate::new(
+            self.window.clone(), view.clone(), menu, 8, width, height,
+        );
+        window_create_top_level(Some(&mut delegate))
+    }
+
+    fn sync_suggest_overlay(&mut self) {
         let locked = self.state.lock.is_locked();
         let modal_open = self.state.modal.is_some();
         let minimized = self.window.is_minimized() != 0;
@@ -1912,6 +1932,9 @@ impl ShellHost {
             && !minimized
             && self.state.omnibox_open
             && !suggestions.is_empty();
+        if show_suggest && self.suggest_win.is_none() {
+            self.suggest_win = self.create_popup(&self.suggest_bv, true, 560, 220);
+        }
         if let Some(swin) = self.suggest_win.as_ref() {
             if show_suggest {
                 let win_w = self.window_size.width.max(760);
@@ -1968,7 +1991,7 @@ impl ShellHost {
         }
     }
 
-    fn sync_pw_prompt_overlay(&self) {
+    fn sync_pw_prompt_overlay(&mut self) {
         let locked = self.state.lock.is_locked();
         let modal_open = self.state.modal.is_some();
         let minimized = self.window.is_minimized() != 0;
@@ -1977,6 +2000,9 @@ impl ShellHost {
             && !minimized
             && self.dom_fullscreen.is_none()
             && self.state.pending_password_prompt.is_some();
+        if show_pw && self.pw_win.is_none() {
+            self.pw_win = self.create_popup(&self.pw_bv, true, 344, 152);
+        }
         if let Some(pwin) = self.pw_win.as_ref() {
             if show_pw {
                 let top_h = self.state.topbar_height_dip();
@@ -2015,7 +2041,7 @@ impl ShellHost {
         }
     }
 
-    fn push_snapshot(&self) {
+    fn snapshot_script(&self) -> CefString {
         let raw_json = self.state.build_snapshot_json();
         let safe_json = raw_json
             .replace('\u{2028}', "\\u2028")
@@ -2023,7 +2049,11 @@ impl ShellHost {
         let script = format!(
             "if (window.__browserinUpdateState) {{ window.__browserinUpdateState({safe_json}); }}"
         );
-        let code = CefString::from(script.as_str());
+        CefString::from(script.as_str())
+    }
+
+    fn push_snapshot(&self) {
+        let code = self.snapshot_script();
         for bv in [
             &self.shell_top_bv,
             &self.left_drawer_bv,
@@ -2321,16 +2351,18 @@ impl ShellHost {
             return;
         }
         self.state.update_checking = true;
+        self.state.update_result = None;
+        self.state.update_progress = None;
         self.state.update_status_text = "Memeriksa pembaruan...".to_owned();
         self.push_snapshot();
         std::thread::spawn(move || {
-            let res = check_latest_windows_release(crate::config::BUILD_VERSION, RELEASE_REPO);
-            push_bg_event(BgEvent::UpdateChecked(res));
+            let res = check_latest_release(crate::config::BUILD_VERSION, RELEASE_REPO, current_target_os());
+            push_bg_event(BgEvent::UpdateChecked(Box::new(res)));
         });
     }
 
     fn run_update_install(&mut self) {
-        if self.state.update_downloading {
+        if self.state.update_downloading || self.state.update_checking {
             return;
         }
         let Some(res) = self.state.update_result.clone() else {
@@ -2535,8 +2567,22 @@ impl ShellHost {
         self.push_snapshot();
     }
 
-    fn maybe_finish_shell_smoke(&self) {
-        if !self.shell_smoke {
+    fn maybe_open_smoke_drawer(&mut self) {
+        if !self.shell_smoke || self.state.left_drawer_open {
+            return;
+        }
+        if self.shell_rendered_tabs != Some(1) || self.tabs_bv.is_empty() {
+            return;
+        }
+        if self.left_overlay.is_some() || self.modal_win.is_some() || self.stage_bar_bv.browser().is_some() {
+            eprintln!("SHELL_SMOKE_FAIL: hidden controls initialized before use");
+            std::process::exit(1);
+        }
+        self.handle_command(ShellCommand::ToggleLeftDrawer);
+    }
+
+    fn finish_shell_smoke(&self) {
+        if !self.shell_smoke || !self.state.left_drawer_open {
             return;
         }
         let Some(rendered_tabs) = self.shell_rendered_tabs else {
@@ -3127,9 +3173,15 @@ impl ShellHost {
                 self.state.update_progress = None;
                 match outcome {
                     Ok(path) => {
-                        self.state.update_status_text =
-                            format!("Pembaruan siap: {}", path.file_name().and_then(|s| s.to_str()).unwrap_or("installer"));
-                        let _ = platform::open_path_with_os(&path);
+                        // A release checksum does not authenticate the publisher.
+                        self.state.update_status_text = format!(
+                            "{}: {}",
+                            self.state.prefs.language.text("SHA-256 cocok", "SHA-256 verified"),
+                            path.display()
+                        );
+                        if let Some(url) = self.state.update_result.as_ref().and_then(|r| r.release_url.clone()) {
+                            self.open_tab_with_context(None, false, Some(&url), true);
+                        }
                     }
                     Err(e) => {
                         self.state.update_status_text = format!("Gagal mengunduh: {e}");
@@ -3271,14 +3323,30 @@ impl ShellHost {
                     self.sync_layout_panes();
                 }
             }
-            UiEvent::ShellPaneLoaded => {
-                self.push_snapshot();
+            UiEvent::ShellPaneLoaded(frame) => {
+                // Initializing one pane must not re-render every other pane.
+                if frame.is_valid() != 0 {
+                    let url = CefString::from(&frame.url()).to_string();
+                    if !url.starts_with("browserin://shell/") {
+                        return;
+                    }
+                    frame.execute_java_script(Some(&self.snapshot_script()), None, 0);
+                    if url == "browserin://shell/?pane=bookmarks" {
+                        self.finish_shell_smoke();
+                    }
+                }
             }
             UiEvent::ShellRendered(count) => {
                 self.shell_rendered_tabs = Some(count);
-                self.maybe_finish_shell_smoke();
+                self.maybe_open_smoke_drawer();
             }
-            UiEvent::ProfileContextReady { profile_id, ctx } => {
+            UiEvent::ProfileContextReady { profile_id, mut ctx } => {
+                // A deleted profile or a newer initialization can outlive this callback.
+                if !self.initializing_contexts.get(&profile_id)
+                    .is_some_and(|current| current.is_same(Some(&mut ctx)) != 0)
+                {
+                    return;
+                }
                 self.initializing_contexts.remove(&profile_id);
                 self.apply_context_network_prefs(&profile_id, &ctx);
                 self.profile_contexts.insert(profile_id.clone(), ctx.clone());
@@ -3289,7 +3357,7 @@ impl ShellHost {
                     self.sync_active_tab_visibility();
                     self.push_snapshot();
                 }
-                self.maybe_finish_shell_smoke();
+                self.maybe_open_smoke_drawer();
             }
             UiEvent::NativeMenuTriggered(act) => {
                 self.active_menu = None;
@@ -3367,10 +3435,13 @@ impl ShellHost {
     }
 
     fn handle_command(&mut self, cmd: ShellCommand) {
-        self.state.touch_activity();
+        self.state.record_command_activity(&cmd);
         match cmd {
-            ShellCommand::Ready => {
-                self.push_snapshot();
+            ShellCommand::SystemThemeChanged { dark } => {
+                if self.state.set_system_dark(dark) {
+                    self.sync_stage_bounds();
+                    self.push_snapshot();
+                }
             }
             ShellCommand::WindowMinimize => {
                 self.window.minimize();
@@ -4910,21 +4981,6 @@ fn is_mime_check(mime: &str) -> bool {
     !mime.is_empty()
 }
 
-fn custom_scheme_options_c_int() -> c_int {
-    let raw_bits = [
-        SchemeOptions::STANDARD,
-        SchemeOptions::DISPLAY_ISOLATED,
-        SchemeOptions::SECURE,
-        SchemeOptions::CORS_ENABLED,
-        SchemeOptions::FETCH_ENABLED,
-    ]
-    .into_iter()
-    .fold(0_u32, |acc, opt| {
-        acc | u32::from_le_bytes(opt.get_raw().to_le_bytes())
-    });
-    c_int::from_le_bytes(raw_bits.to_le_bytes())
-}
-
 wrap_app! {
     pub struct BrowserinApp {
         launch: LaunchConfig,
@@ -4932,12 +4988,7 @@ wrap_app! {
 
     impl App {
         fn on_register_custom_schemes(&self, registrar: Option<&mut SchemeRegistrar>) {
-            if let Some(reg) = registrar {
-                reg.add_custom_scheme(
-                    Some(&CefString::from("browserin")),
-                    custom_scheme_options_c_int(),
-                );
-            }
+            crate::registration::register_browserin(registrar);
         }
 
         fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
@@ -4991,7 +5042,13 @@ wrap_browser_process_handler! {
 }
 
 fn start_shell_window(data_root: PathBuf, initial_url: String, shell_smoke: bool) {
-    let mut state = ShellState::load(data_root).expect("gagal memuat ShellState");
+    let mut state = match ShellState::load(data_root) {
+        Ok(state) => state,
+        Err(error) => {
+            eprintln!("Browserin: gagal memuat data aplikasi: {error}");
+            std::process::exit(1);
+        }
+    };
     state.engine_version = format!("CEF {}", cef_version_label());
     let (cmd_tx, cmd_rx) = mpsc::channel::<ShellCommand>();
 
@@ -5171,7 +5228,6 @@ wrap_window_delegate! {
         radius_dip: i32,
         init_width: c_int,
         init_height: c_int,
-        win_slot: Rc<RefCell<Option<Window>>>,
     }
 
     impl ViewDelegate {}
@@ -5181,7 +5237,6 @@ wrap_window_delegate! {
     impl WindowDelegate {
         fn on_window_created(&self, window: Option<&mut Window>) {
             if let Some(win) = window {
-                *self.win_slot.borrow_mut() = Some(win.clone());
                 let mut v = View::from(&self.bv);
                 win.add_child_view(Some(&mut v));
                 win.hide();
@@ -5612,21 +5667,16 @@ wrap_window_delegate! {
             if let Some(mml) = monitor_mid_panel.get_layout().and_then(|x| x.as_box_layout()) {
                 mml.set_flex_for_view(Some(&mut View::from(&monitor_inner_panel)), 1);
             }
-            monitor_bezel_panel.add_child_view(Some(&mut View::from(&mon_top_bv)));
             monitor_bezel_panel.add_child_view(Some(&mut View::from(&monitor_mid_panel)));
-            monitor_bezel_panel.add_child_view(Some(&mut View::from(&mon_bot_bv)));
             if let Some(ml) = monitor_bezel_panel.get_layout().and_then(|x| x.as_box_layout()) {
                 ml.set_flex_for_view(Some(&mut View::from(&monitor_mid_panel)), 1);
             }
 
-            phone_inner_panel.add_child_view(Some(&mut View::from(&vk_bv)));
             phone_mid_panel.add_child_view(Some(&mut View::from(&phone_inner_panel)));
             if let Some(pml) = phone_mid_panel.get_layout().and_then(|x| x.as_box_layout()) {
                 pml.set_flex_for_view(Some(&mut View::from(&phone_inner_panel)), 1);
             }
-            phone_bezel_panel.add_child_view(Some(&mut View::from(&phone_top_bv)));
             phone_bezel_panel.add_child_view(Some(&mut View::from(&phone_mid_panel)));
-            phone_bezel_panel.add_child_view(Some(&mut View::from(&phone_bot_bv)));
             if let Some(pl) = phone_bezel_panel.get_layout().and_then(|x| x.as_box_layout()) {
                 pl.set_flex_for_view(Some(&mut View::from(&phone_mid_panel)), 1);
             }
@@ -5642,7 +5692,6 @@ wrap_window_delegate! {
                 rl.set_flex_for_view(Some(&mut View::from(&stage_main_panel)), 1);
             }
 
-            stage_panel.add_child_view(Some(&mut View::from(&stage_bar_bv)));
             stage_panel.add_child_view(Some(&mut View::from(&stage_row_panel)));
             if let Some(sl) = stage_panel.get_layout().and_then(|x| x.as_box_layout()) {
                 sl.set_flex_for_view(Some(&mut View::from(&stage_row_panel)), 1);
@@ -5654,69 +5703,12 @@ wrap_window_delegate! {
 
             let mut top_v = View::from(&top_bv);
             let mut body_v = View::from(&body_panel);
-            let mut lock_v = View::from(&lock_bv);
-            lock_v.set_visible(0);
             root_panel.add_child_view(Some(&mut top_v));
             root_panel.add_child_view(Some(&mut body_v));
-            root_panel.add_child_view(Some(&mut lock_v));
             root_layout.set_flex_for_view(Some(&mut body_v), 1);
 
             let mut root_v = View::from(&root_panel);
             window.add_child_view(Some(&mut root_v));
-
-            // Floating sidebar overlays (tidak mendorong/menyusutkan lebar stage halaman web)
-            let mut left_v = View::from(&left_bv);
-            let left_overlay =
-                window.add_overlay_view(Some(&mut left_v), DockingMode::CUSTOM, 1);
-            if let Some(ov) = left_overlay.as_ref() {
-                ov.set_visible(0);
-            }
-
-            let mut right_v = View::from(&right_bv);
-            let right_overlay =
-                window.add_overlay_view(Some(&mut right_v), DockingMode::CUSTOM, 1);
-            if let Some(ov) = right_overlay.as_ref() {
-                ov.set_visible(0);
-            }
-
-            let suggest_win_slot = Rc::new(RefCell::new(None));
-            let mut suggest_del = PopupOverlayWindowDelegate::new(
-                window.clone(),
-                suggest_bv.clone(),
-                true,
-                8,
-                560,
-                220,
-                Rc::clone(&suggest_win_slot),
-            );
-            let _ = window_create_top_level(Some(&mut suggest_del));
-            let suggest_win = suggest_win_slot.borrow_mut().take();
-
-            let modal_win_slot = Rc::new(RefCell::new(None));
-            let mut modal_del = PopupOverlayWindowDelegate::new(
-                window.clone(),
-                modal_bv.clone(),
-                false,
-                8,
-                440,
-                300,
-                Rc::clone(&modal_win_slot),
-            );
-            let _ = window_create_top_level(Some(&mut modal_del));
-            let modal_win = modal_win_slot.borrow_mut().take();
-
-            let pw_win_slot = Rc::new(RefCell::new(None));
-            let mut pw_del = PopupOverlayWindowDelegate::new(
-                window.clone(),
-                pw_bv.clone(),
-                true,
-                8,
-                344,
-                152,
-                Rc::clone(&pw_win_slot),
-            );
-            let _ = window_create_top_level(Some(&mut pw_del));
-            let pw_win = pw_win_slot.borrow_mut().take();
 
             // Keyboard accelerators global
             window.set_accelerator(CMD_NEW_TAB, 0x54, 0, 1, 0, 1);
@@ -5822,11 +5814,11 @@ wrap_window_delegate! {
                 root_panel,
                 root_layout,
                 stage_panel,
-                left_overlay,
-                right_overlay,
-                suggest_win,
-                modal_win,
-                pw_win,
+                left_overlay: None,
+                right_overlay: None,
+                suggest_win: None,
+                modal_win: None,
+                pw_win: None,
                 last_modal_size: None,
                 active_menu: None,
                 cef_download_cbs: HashMap::new(),
@@ -6077,8 +6069,8 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             _http_status_code: c_int,
         ) {
-            if frame.is_some_and(|f| f.is_main() != 0) {
-                push_ui_event(UiEvent::ShellPaneLoaded);
+            if let Some(frame) = frame.filter(|f| f.is_main() != 0) {
+                push_ui_event(UiEvent::ShellPaneLoaded(frame.clone()));
             }
         }
 
@@ -6922,6 +6914,21 @@ wrap_client! {
         fn load_handler(&self) -> Option<LoadHandler> {
             Some(SmokeLoadHandler::new(self.window.clone()))
         }
+
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+            Some(SmokeLifeSpanHandler::new())
+        }
+    }
+}
+
+wrap_life_span_handler! {
+    struct SmokeLifeSpanHandler {}
+
+    impl LifeSpanHandler {
+        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            // The native window can disappear before CEF finishes closing its browser.
+            quit_message_loop();
+        }
     }
 }
 
@@ -6939,7 +6946,8 @@ wrap_load_handler! {
         ) {
             if frame.is_some_and(|f| f.is_main() != 0) {
                 println!("SMOKE_LOAD_END");
-                if let Some(win) = self.window.borrow().as_ref() {
+                let window = self.window.borrow().clone();
+                if let Some(win) = window {
                     win.close();
                 }
             }
@@ -6981,12 +6989,15 @@ wrap_window_delegate! {
         }
 
         fn can_close(&self, _window: Option<&mut Window>) -> c_int {
-            1
+            self.browser_view
+                .as_ref()
+                .and_then(|view| view.browser())
+                .and_then(|browser| browser.host())
+                .map_or(1, |host| host.try_close_browser())
         }
 
         fn on_window_destroyed(&self, _window: Option<&mut Window>) {
             *self.window.borrow_mut() = None;
-            quit_message_loop();
         }
 
         fn initial_bounds(&self, _window: Option<&mut Window>) -> Rect {
@@ -7067,9 +7078,8 @@ fn start_probe_context(
     url: &str,
     is_primary_a: bool,
 ) -> RequestContext {
-    let cache_dir = cef_profile_dir_under(data_root, profile_id)
-        .unwrap_or_else(|_| data_root.join("profiles").join(profile_id));
-    let _ = std::fs::create_dir_all(&cache_dir);
+    let cache_dir = cef_profile_dir_under(data_root, profile_id).expect("ID profil probe tidak valid");
+    std::fs::create_dir_all(&cache_dir).expect("gagal membuat direktori probe");
     let settings = RequestContextSettings {
         cache_path: CefString::from(cache_dir.to_string_lossy().as_ref()),
         persist_session_cookies: 1,
@@ -7505,11 +7515,16 @@ fn should_reclaim_omnibox_focus(
 
 /// Menyelaraskan satu overlay sidebar hanya saat visibilitas atau ukurannya benar-benar berubah.
 fn sync_drawer_overlay(
-    ov: Option<&OverlayController>,
+    window: &Window,
+    view: &BrowserView,
+    overlay: &mut Option<OverlayController>,
     want_visible: bool,
     target_bounds: Rect,
 ) -> bool {
-    let Some(ov) = ov else {
+    if want_visible && overlay.is_none() {
+        *overlay = window.add_overlay_view(Some(&mut View::from(view)), DockingMode::CUSTOM, 1);
+    }
+    let Some(ov) = overlay.as_ref() else {
         return false;
     };
     let plan = plan_overlay_sync(
@@ -7531,6 +7546,11 @@ fn sync_drawer_overlay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_request_events_do_not_reserve_an_inline_release_manifest() {
+        assert!(std::mem::size_of::<BgEvent>() < std::mem::size_of::<UpdateCheckResult>());
+    }
 
     #[test]
     fn overlay_sync_skips_redundant_show_and_bounds_when_already_open() {
@@ -7608,22 +7628,5 @@ mod tests {
         assert_eq!(bv["kind"], "bookmark_form");
         assert_eq!(bv["targetProfileId"], "p1");
         assert_eq!(bv["profileOnly"], true);
-    }
-
-    #[test]
-    fn custom_scheme_options_c_int_sets_all_required_flags() {
-        let bits = custom_scheme_options_c_int();
-        let expected = [
-            SchemeOptions::STANDARD,
-            SchemeOptions::DISPLAY_ISOLATED,
-            SchemeOptions::SECURE,
-            SchemeOptions::CORS_ENABLED,
-            SchemeOptions::FETCH_ENABLED,
-        ];
-        for flag in expected {
-            let raw = c_int::from_le_bytes(flag.get_raw().to_le_bytes());
-            assert_ne!(raw, 0);
-            assert_eq!(bits & raw, raw);
-        }
     }
 }

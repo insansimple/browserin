@@ -20,13 +20,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&output_path)?;
 
     #[cfg(target_os = "windows")]
-    let bundle_path = cef::build_util::win::bundle(&output_path, &target_dir, "browserin-cef")?;
+    let bundle_path = {
+        // Rust names the client DLL with an underscore. CEF loads the DLL
+        // matching the executable name, so rename the pair together.
+        cef::build_util::win::bundle(&output_path, &target_dir, "browserin_cef")?;
+        for suffix in ["dll", "exe.manifest", "exe"] {
+            std::fs::rename(
+                output_path.join(format!("browserin_cef.{suffix}")),
+                output_path.join(format!("browserin-cef.{suffix}")),
+            )?;
+        }
+        std::fs::remove_file(output_path.join("browserin_cef.pdb"))?;
+        output_path.join("browserin-cef.exe")
+    };
 
     #[cfg(target_os = "linux")]
     let bundle_path = cef::build_util::linux::bundle(&output_path, &target_dir, "browserin-cef")?;
 
     #[cfg(target_os = "macos")]
     let bundle_path = {
+        // CEF derives helper names from the application name. Keep the same
+        // name for the bundle, main executable and helpers through installation.
+        std::fs::copy(target_dir.join("browserin-cef"), target_dir.join("Browserin"))?;
         let info = cef::build_util::mac::BundleInfo::new(
             "Browserin",
             "com.browserin.browser.cef-preview",
@@ -37,7 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cef::build_util::mac::bundle(
             &output_path,
             &target_dir,
-            "browserin-cef",
+            "Browserin",
             "browserin-cef-helper",
             None,
             info,

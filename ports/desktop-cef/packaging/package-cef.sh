@@ -45,6 +45,7 @@ EOF
         -e "s/^Icon=browserin$/Icon=$package/" \
         "$repo_root/packaging/unix/browserin.desktop" > "$root/usr/share/applications/$package.desktop"
     install -Dm644 "$repo_root/LICENSE" "$root/usr/share/doc/$package/copyright"
+    install -Dm644 "$repo_root/NOTICE" "$root/usr/share/doc/$package/NOTICE"
     install -Dm644 "$repo_root/THIRD_PARTY_NOTICES.md" "$root/usr/share/doc/$package/third-party-notices.md"
     install -Dm644 "$repo_root/core/assets/easyprivacy/EASYPRIVACY-NOTICE.txt" "$root/usr/share/doc/$package/easyprivacy-notice.txt"
 
@@ -68,9 +69,9 @@ EOF
     ;;
 
   Darwin-arm64)
-    src_app="$bundle_dir/browserin-cef.app"
+    src_app="$bundle_dir/Browserin.app"
     test -d "$src_app"
-    actual_version="$("$src_app/Contents/MacOS/browserin-cef" --version)"
+    actual_version="$("$src_app/Contents/MacOS/Browserin" --version)"
     if [[ "$actual_version" != "$version" ]]; then
       printf 'Binary version %s does not match requested %s\n' "$actual_version" "$version" >&2
       exit 1
@@ -83,6 +84,7 @@ EOF
 
     mkdir -p "$app/Contents/Resources"
     install -m644 "$repo_root/LICENSE" "$app/Contents/Resources/LICENSE"
+    install -m644 "$repo_root/NOTICE" "$app/Contents/Resources/NOTICE"
     install -m644 "$repo_root/THIRD_PARTY_NOTICES.md" "$app/Contents/Resources/THIRD_PARTY_NOTICES.md"
     install -m644 "$repo_root/core/assets/easyprivacy/EASYPRIVACY-NOTICE.txt" "$app/Contents/Resources/EASYPRIVACY-NOTICE.txt"
 
@@ -97,14 +99,38 @@ EOF
     plist="$app/Contents/Info.plist"
     /usr/libexec/PlistBuddy -c "Set :CFBundleName $app_name" "$plist" || /usr/libexec/PlistBuddy -c "Add :CFBundleName string $app_name" "$plist"
     /usr/libexec/PlistBuddy -c "Set :CFBundleIconFile Browserin.icns" "$plist" || /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string Browserin.icns" "$plist"
-    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${version%%-*}" "$plist" || true
-    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${version%%-*}" "$plist" || true
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${version%%-*}" "$plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${version%%-*}" "$plist"
     plutil -lint "$plist"
 
-    # Note: Public releases require Apple Developer ID signing and notarization; CI uses ad-hoc signing.
-    codesign --force --deep --sign - "$app"
+    # cef-rs copies the parent bundle ID into every helper. Give each process
+    # its own identity, then seal nested code before signing the outer app.
+    frameworks="$app/Contents/Frameworks"
+    framework="$frameworks/Chromium Embedded Framework.framework"
+    bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")
+    for helper in "$frameworks"/Browserin\ Helper*.app; do
+      case "${helper##*/}" in
+        "Browserin Helper.app") suffix=helper ;;
+        "Browserin Helper (Renderer).app") suffix=helper.renderer ;;
+        "Browserin Helper (GPU).app") suffix=helper.gpu ;;
+        "Browserin Helper (Plugin).app") suffix=helper.plugin ;;
+        "Browserin Helper (Alerts).app") suffix=helper.alerts ;;
+        *) printf 'Unknown CEF helper: %s\n' "$helper" >&2; exit 1 ;;
+      esac
+      /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $bundle_id.$suffix" "$helper/Contents/Info.plist"
+      codesign --force --sign - "$helper"
+    done
+    for library in "$framework"/Libraries/*.dylib; do
+      if [[ -f "$library" ]]; then codesign --force --sign - "$library"; fi
+    done
+    codesign --force --sign - "$framework"
+    codesign --force --sign - "$app"
     codesign --verify --strict --deep "$app"
 
+    # Test the same ad-hoc signature and helpers that will ship in this image.
+    # Public distribution still requires Developer ID and notarization.
+    python3 packaging/verify-lifecycle.py --bundle "$app/Contents/MacOS/Browserin" --version "$version"
+    codesign --verify --strict --deep "$app"
     ln -s /Applications "$root/Applications"
     output="$out_dir/Browserin-macos-arm64.dmg"
     hdiutil create -volname "$app_name" -srcfolder "$root" -format UDZO -ov "$output"

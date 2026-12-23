@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -14,8 +15,14 @@ LEGACY_APP_ID = "com.browserin.browser"
 CEF_DATA_ID = "com.browserin.browser.cef-preview"
 
 
-def run(*args, env=None):
-    return subprocess.run(args, check=True, env=env, text=True, capture_output=True)
+def run(*args, env=None, timeout=300):
+    print("Running", *args, flush=True)
+    try:
+        return subprocess.run(args, check=True, env=env, text=True, capture_output=True, timeout=timeout)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        print(exc.stdout, file=sys.stderr)
+        print(exc.stderr, file=sys.stderr)
+        raise
 
 
 def seed_legacy_v1_data(local_base: Path, roaming_base: Path) -> None:
@@ -57,6 +64,11 @@ def seed_legacy_v1_data(local_base: Path, roaming_base: Path) -> None:
 
 def verify_migration_and_rollback(binary: Path, expected_version: str) -> None:
     """Verify --version, --migrate-check (with backup + intact v1 data), and --shell-smoke/--smoke-test."""
+    if os.name == "nt":
+        size = binary.stat().st_size
+        print(f"Windows executable: {size:,} bytes (excluding the bundled CEF runtime)")
+        if size >= 10_000_000:
+            raise RuntimeError("Windows executable must be smaller than 10 MB")
     ver = run(str(binary), "--version").stdout.strip()
     if ver != expected_version:
         raise RuntimeError(f"Expected version {expected_version}, got {ver}")
@@ -108,10 +120,35 @@ def verify_migration_and_rollback(binary: Path, expected_version: str) -> None:
             raise RuntimeError(f"Migration was not idempotent: {second}")
 
 
-def run_smoke_flags(binary: Path) -> None:
+def run_smoke_flags(binary: Path, *, isolation=False) -> None:
     prefix = ["xvfb-run", "-a"] if sys.platform == "linux" and not os.environ.get("DISPLAY") else []
-    run(*prefix, str(binary), "--smoke-test")
-    run(*prefix, str(binary), "--shell-smoke")
+    load = run(*prefix, str(binary), "--smoke-test", timeout=90)
+    if "SMOKE_LOAD_END" not in load.stdout.splitlines():
+        raise RuntimeError("Missing main frame load result")
+    shell = run(*prefix, str(binary), "--shell-smoke", timeout=90)
+    if not any(line.startswith("SHELL_SMOKE_OK: rendered_tabs=1 top=") for line in shell.stdout.splitlines()):
+        raise RuntimeError("Missing rendered shell tab or layout result")
+    print(shell.stdout.strip())
+    if isolation:
+        probe = run(*prefix, str(binary), "--isolation-probe", timeout=150)
+        if "ISOLATION_PROBE_OK: profiles=2 ephemeral=2 popup_inherited=true restart_persisted=true" not in probe.stdout:
+            raise RuntimeError("Missing isolation probe result")
+        print(probe.stdout.strip())
+
+
+def verify_mac_helpers(app: Path) -> None:
+    contents = app / "Contents"
+    identifiers = {plistlib.loads((contents / "Info.plist").read_bytes())["CFBundleIdentifier"]}
+    helpers = list((contents / "Frameworks").glob("Browserin Helper*.app"))
+    for name in ("Browserin Helper.app", "Browserin Helper (Renderer).app", "Browserin Helper (GPU).app"):
+        if contents / "Frameworks" / name not in helpers:
+            raise RuntimeError(f"Missing CEF helper: {name}")
+    for helper in helpers:
+        info = plistlib.loads((helper / "Contents/Info.plist").read_bytes())
+        identifier = info["CFBundleIdentifier"]
+        if not identifier or identifier in identifiers:
+            raise RuntimeError(f"Missing or duplicate bundle identifier for {helper.name}")
+        identifiers.add(identifier)
 
 
 class PackageHost:
@@ -119,18 +156,22 @@ class PackageHost:
         self.temp_root = temp_root
         if sys.platform == "linux":
             self.binary = Path("/usr/bin/browserin")
+            self.notices = Path("/usr/share/doc/browserin")
         elif sys.platform == "darwin":
             self.app = temp_root / "Browserin.app"
-            self.binary = self.app / "Contents/MacOS/browserin-cef"
+            self.binary = self.app / "Contents/MacOS/Browserin"
+            self.notices = self.app / "Contents/Resources"
         elif os.name == "nt":
             self.install_dir = temp_root / "install"
             self.binary = self.install_dir / "browserin-cef.exe"
+            self.notices = self.install_dir
         else:
             raise RuntimeError(f"Unsupported OS: {sys.platform}")
 
     def install(self, package: Path) -> None:
         if sys.platform == "linux":
-            run("sudo", "apt-get", "install", "-y", "--allow-downgrades", str(package))
+            # APT treats bare relative paths as repository package names.
+            run("sudo", "apt-get", "install", "-y", "--reinstall", str(package.resolve(strict=True)))
         elif sys.platform == "darwin":
             mount = self.temp_root / "mount"
             mount.mkdir(exist_ok=True)
@@ -140,6 +181,7 @@ class PackageHost:
                     shutil.rmtree(self.app)
                 run("ditto", str(mount / "Browserin.app"), str(self.app))
                 run("codesign", "--verify", "--strict", "--deep", str(self.app))
+                verify_mac_helpers(self.app)
             finally:
                 run("hdiutil", "detach", str(mount))
         else:
@@ -153,6 +195,13 @@ class PackageHost:
             )
         if not self.binary.is_file():
             raise RuntimeError(f"Installed executable missing at {self.binary}")
+
+    def verify_notices(self) -> None:
+        root = Path(__file__).resolve().parents[3]
+        for source in ("LICENSE", "NOTICE"):
+            name = "copyright" if sys.platform == "linux" and source == "LICENSE" else source
+            if (self.notices / name).read_text(encoding="utf-8") != (root / source).read_text(encoding="utf-8"):
+                raise RuntimeError(f"Installed {source} does not match the release source")
 
     def uninstall(self) -> None:
         if sys.platform == "linux" and self.binary.exists():
@@ -171,18 +220,29 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("package", type=Path)
     parser.add_argument("--version", required=True)
+    parser.add_argument("--bundle", action="store_true", help="Test the unpacked executable without installing")
     args = parser.parse_args()
+
+    if args.bundle:
+        binary = args.package.resolve(strict=True)
+        if run(str(binary), "--version").stdout.strip() != args.version:
+            raise RuntimeError("Bundle version mismatch")
+        run_smoke_flags(binary, isolation=True)
+        return
 
     with tempfile.TemporaryDirectory(prefix="browserin-cef-lifecycle-") as tmp:
         host = PackageHost(Path(tmp))
         # 1. Clean install & functional + migration verification
         host.install(args.package)
         try:
+            host.verify_notices()
             verify_migration_and_rollback(host.binary, args.version)
             run_smoke_flags(host.binary)
             # 2. In-place upgrade / re-install check
             host.install(args.package)
+            host.verify_notices()
             verify_migration_and_rollback(host.binary, args.version)
+            run_smoke_flags(host.binary, isolation=True)
         finally:
             # 3. Clean uninstall
             host.uninstall()
